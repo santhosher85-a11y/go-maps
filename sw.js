@@ -3,7 +3,7 @@
    those requests are passed straight through to the network, untouched. */
 "use strict";
 
-var CACHE = "go-maps-v1";
+var CACHE = "go-maps-v2";
 var SHELL = [
   "./",
   "index.html",

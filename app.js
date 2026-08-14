@@ -315,14 +315,58 @@
     });
   }
 
-  /* ---------- geocode (the only outbound request this app makes) ---------- */
-  function geocode(q){
-    var m=q.match(/^\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$/);
-    if(m){
-      var la=+m[1], lo=+m[2];
-      if(Math.abs(la)>90 || Math.abs(lo)>180) return Promise.resolve(null);
-      return Promise.resolve({lat:la, lon:lo, name:la.toFixed(4)+","+lo.toFixed(4)});
-    }
+  /* ---------- distance helpers ---------- */
+  function metres(la1,lo1,la2,lo2){
+    var R=6371000, p=Math.PI/180;
+    var dla=(la2-la1)*p, dlo=(lo2-lo1)*p;
+    var a=Math.sin(dla/2)*Math.sin(dla/2) +
+          Math.cos(la1*p)*Math.cos(la2*p)*Math.sin(dlo/2)*Math.sin(dlo/2);
+    return 2*R*Math.asin(Math.min(1,Math.sqrt(a)));
+  }
+  function fmtDist(m){
+    if(m<1000) return Math.round(m/10)*10 + " m";
+    if(m<10000) return (m/1000).toFixed(1) + " km";
+    return Math.round(m/1000) + " km";
+  }
+  function here(){ return hasOrigin() ? [S.olat,S.olon] : [S.lat,S.lon]; }
+
+  /* ---------- place search ----------
+     Photon (photon.komoot.io) is an OpenStreetMap geocoder built for as-you-type
+     search. Nominatim's usage policy forbids autocomplete, so it is used only as a
+     one-shot fallback when you press GO. Both are plain fetches — no SDK, no key. */
+  function parseLL(q){
+    var m=q.match(/^\s*(-?\d+(?:\.\d+)?)\s*[, ]\s*(-?\d+(?:\.\d+)?)\s*$/);
+    if(!m) return null;
+    var la=+m[1], lo=+m[2];
+    if(Math.abs(la)>90 || Math.abs(lo)>180) return null;
+    return {lat:la, lon:lo, name:la.toFixed(4)+","+lo.toFixed(4), sub:"coordinates"};
+  }
+  function tidy(p){
+    var name = p.name || p.street || p.city || p.county || "";
+    if(p.housenumber && p.street) name = p.housenumber + " " + p.street;
+    var bits = [p.street && p.street!==name ? p.street : null, p.district, p.city,
+                p.county, p.state, p.country].filter(Boolean);
+    var seen={}, sub=[];
+    bits.forEach(function(b){ if(!seen[b]){ seen[b]=1; sub.push(b); } });
+    return { name: String(name||"?").slice(0,70), sub: sub.slice(0,3).join(", ").slice(0,80) };
+  }
+  function photonSearch(q, signal){
+    var c = here();
+    var url = "https://photon.komoot.io/api/?q=" + encodeURIComponent(q) +
+              "&limit=8&lang=en&lat=" + c[0].toFixed(4) + "&lon=" + c[1].toFixed(4);
+    return fetch(url, {signal:signal, referrerPolicy:"no-referrer", cache:"no-store"})
+      .then(function(r){ return r.ok ? r.json() : null; })
+      .then(function(j){
+        if(!j || !j.features) return [];
+        return j.features.map(function(f){
+          var g=f.geometry && f.geometry.coordinates, p=f.properties||{};
+          if(!g || g.length<2) return null;
+          var t=tidy(p);
+          return {lat:+g[1], lon:+g[0], name:t.name, sub:t.sub};
+        }).filter(Boolean);
+      });
+  }
+  function nominatimOne(q){
     var url="https://nominatim.openstreetmap.org/search?format=json&limit=1&q="+encodeURIComponent(q);
     return fetch(url, {headers:{"Accept":"application/json"}, referrerPolicy:"no-referrer", cache:"no-store"})
       .then(function(r){ return r.ok ? r.json() : null; })
@@ -330,53 +374,186 @@
         if(!j || !j.length) return null;
         var la=parseFloat(j[0].lat), lo=parseFloat(j[0].lon);
         if(isNaN(la)||isNaN(lo)) return null;
-        return {lat:la, lon:lo, name:String(j[0].display_name||q).split(",").slice(0,2).join(",").slice(0,80)};
+        var parts=String(j[0].display_name||q).split(",");
+        return {lat:la, lon:lo, name:parts[0].slice(0,70), sub:parts.slice(1,4).join(",").trim().slice(0,80)};
       })
       .catch(function(){ return null; });
   }
 
-  /* ---------- THE ONE GO ---------- */
-  function pushRecent(name){
-    if(!name) return;
-    recents = [name].concat(recents.filter(function(x){ return x!==name; })).slice(0,8);
-    var dl=$("recents");
-    while(dl.firstChild) dl.removeChild(dl.firstChild);
-    recents.forEach(function(n){
-      var o=document.createElement("option"); o.value=n; dl.appendChild(o);
+  /* ---------- recents ---------- */
+  var R_KEY="gomaps.recents.v1";
+  function loadRecents(){
+    try{ var a=JSON.parse(localStorage.getItem(R_KEY)); if(a && a.length) recents=a; }catch(e){}
+  }
+  function pushRecent(d){
+    if(!d || d.lat===undefined) return;
+    recents = [{name:d.name, sub:d.sub||"", lat:d.lat, lon:d.lon}]
+      .concat(recents.filter(function(x){
+        return !(Math.abs(x.lat-d.lat)<0.0002 && Math.abs(x.lon-d.lon)<0.0002);
+      })).slice(0,8);
+    try{ localStorage.setItem(R_KEY, JSON.stringify(recents)); }catch(e){}
+  }
+
+  /* ---------- suggestion list ---------- */
+  var sug=$("sug"), sugRows=[], sugIdx=-1, sugCtl=null, sugTimer=null, lastQ="";
+
+  function hideSug(){ sug.classList.remove("on"); sugIdx=-1; }
+  function el(tag, cls, txt){
+    var e=document.createElement(tag);
+    if(cls) e.className=cls;
+    if(txt!==undefined) e.textContent=txt;
+    return e;
+  }
+  var lastDraw=null, meAsked=false;
+
+  // Ask for the position once the user shows intent (taps the box), so distances
+  // are ready and picking a place locks both maps instantly.
+  function ensureMe(){
+    if(meAsked || !S.autoGps || hasOrigin() || watchId!==null) return;
+    meAsked=true;
+    getPositionOnce().then(function(me){
+      if(!me) return;
+      S.lat=me[0]; S.lon=me[1]; S.olat=me[0]; S.olon=me[1];
+      persist();
+      if(lastDraw && sug.classList.contains("on")) drawSug(lastDraw.l, lastDraw.h, lastDraw.q);
     });
+  }
+
+  function drawSug(list, headText, q){
+    lastDraw={l:list, h:headText, q:q};
+    while(sug.firstChild) sug.removeChild(sug.firstChild);
+    sugRows=[]; sugIdx=-1;
+    if(headText) sug.appendChild(el("div","sgh",headText));
+
+    var c=here(), haveMe=hasOrigin();
+    list.forEach(function(item, i){
+      var row=el("div","sg");
+      row.appendChild(el("div","ic", item.recent ? "🕘" : "📍"));
+      var tx=el("div","tx");
+      tx.appendChild(el("div","t1", item.name));
+      if(item.sub) tx.appendChild(el("div","t2", item.sub));
+      row.appendChild(tx);
+      if(haveMe){
+        var m=metres(c[0],c[1],item.lat,item.lon);
+        if(m>5) row.appendChild(el("div","d", fmtDist(m)));
+      }
+      row.addEventListener("click", function(){ choose(item); });
+      sug.appendChild(row);
+      sugRows.push({node:row, item:item});
+    });
+
+    if(!list.length) sug.appendChild(el("div","sgempty","எதுவும் கிடைக்கல — Google / Waze-ல தேடிப் பாருங்க"));
+
+    if(q){
+      var f=el("div","sgf");
+      var bg=el("button","btn sm","Google-ல தேடு ↗");
+      bg.addEventListener("click", function(){
+        open("https://www.google.com/maps/search/?api=1&query="+encodeURIComponent(q));
+      });
+      var bw=el("button","btn sm","Waze-ல தேடு ↗");
+      bw.addEventListener("click", function(){
+        open("https://www.waze.com/ul?q="+encodeURIComponent(q)+"&navigate=yes");
+      });
+      f.appendChild(bg); f.appendChild(bw);
+      sug.appendChild(f);
+    }
+    sug.scrollTop=0;
+    sug.classList.add("on");
+  }
+  function highlight(n){
+    sugRows.forEach(function(r,i){ r.node.classList.toggle("sel", i===n); });
+    if(sugRows[n]) sugRows[n].node.scrollIntoView({block:"nearest"});
+    sugIdx=n;
+  }
+  function showRecents(){
+    if(!recents.length){ hideSug(); return; }
+    drawSug(recents.map(function(r){
+      return {lat:r.lat, lon:r.lon, name:r.name, sub:r.sub, recent:true};
+    }), "சமீபத்தில போன இடங்கள்", "");
+  }
+  function runSearch(q){
+    var ll=parseLL(q);
+    if(ll){ drawSug([ll], "Coordinates", ""); return; }
+    if(sugCtl) sugCtl.abort();
+    sugCtl = (window.AbortController) ? new AbortController() : null;
+    photonSearch(q, sugCtl ? sugCtl.signal : undefined)
+      .then(function(list){
+        if($("dest").value.trim()!==q) return;      // user typed on — drop stale result
+        drawSug(list, list.length ? "இடங்கள்" : "", q);
+      })
+      .catch(function(e){
+        if(e && e.name==="AbortError") return;
+        if($("dest").value.trim()===q) drawSug([], "", q);
+      });
+  }
+  $("dest").addEventListener("input", function(){
+    var q=this.value.trim();
+    clearTimeout(sugTimer);
+    if(q.length<2){ lastQ=""; showRecents(); return; }
+    if(q===lastQ) return;
+    lastQ=q;
+    sugTimer=setTimeout(function(){ runSearch(q); }, 280);
+  });
+  $("dest").addEventListener("focus", function(){
+    ensureMe();
+    if(this.value.trim().length<2) showRecents();
+  });
+  $("dest").addEventListener("keydown", function(e){
+    if(e.key==="ArrowDown"){ e.preventDefault(); if(sugRows.length) highlight((sugIdx+1)%sugRows.length); }
+    else if(e.key==="ArrowUp"){ e.preventDefault(); if(sugRows.length) highlight((sugIdx-1+sugRows.length)%sugRows.length); }
+    else if(e.key==="Escape"){ hideSug(); }
+    else if(e.key==="Enter"){
+      e.preventDefault();
+      if(sugIdx>=0 && sugRows[sugIdx]) choose(sugRows[sugIdx].item);
+      else doGo();
+    }
+  });
+  document.addEventListener("click", function(e){
+    if(!sug.contains(e.target) && e.target!==$("dest")) hideSug();
+  });
+
+  /* ---------- THE ONE GO ---------- */
+  function lockTrip(d, me){
+    S.dlat=d.lat; S.dlon=d.lon; S.dname=d.name;
+    pushRecent(d);
+    if(me){ S.lat=me[0]; S.lon=me[1]; S.olat=me[0]; S.olon=me[1]; }
+    else if(!hasOrigin()){ S.olat=S.lat; S.olon=S.lon; }
+    S.gmode="route";                                 // Google locks onto the route
+    if(!me && !hasOrigin() && S.wfollow==="me") S.wfollow="dest";
+    render(false);
+    if(watchId===null && S.autoGps) startWatch();
+    toast("Both maps locked → " + d.name);
+    if(S.autoWaze) openWaze();
+  }
+  // tapped a row in the list — no waiting, we already have the coordinates
+  function choose(item){
+    $("dest").value=item.name;
+    lastQ=item.name;
+    hideSug(); $("dest").blur();
+    if(S.autoGps && !hasOrigin()){
+      getPositionOnce().then(function(me){ lockTrip(item, me); });
+    } else lockTrip(item, null);
   }
   var going=false;
   function doGo(){
     if(going) return;
     var q = $("dest").value.trim();
     if(!q){ $("dest").focus(); toast("Type where you want to go"); return; }
+    if(sugRows.length){ choose(sugRows[0].item); return; }   // take the top suggestion
+    var ll=parseLL(q);
+    if(ll){ choose(ll); return; }
+
     going=true; $("goBtn").classList.add("busy"); $("goBtn").textContent="…";
-    $("dest").blur();
+    $("dest").blur(); hideSug();
     toast("Finding " + q + "…");
-
-    Promise.all([ geocode(q), S.autoGps ? getPositionOnce() : Promise.resolve(null) ])
+    Promise.all([ nominatimOne(q), S.autoGps ? getPositionOnce() : Promise.resolve(null) ])
     .then(function(r){
-      var d=r[0], me=r[1];
       going=false; $("goBtn").classList.remove("busy"); $("goBtn").textContent="GO";
-      if(!d){ toast("Couldn't find that — try lat,lon"); return; }
-
-      S.dlat=d.lat; S.dlon=d.lon; S.dname=d.name;
-      pushRecent(d.name);
-
-      if(me){ S.lat=me[0]; S.lon=me[1]; S.olat=me[0]; S.olon=me[1]; }
-      else if(!hasOrigin()){ S.olat=S.lat; S.olon=S.lon; }
-
-      S.gmode="route";                        // Google locks onto the route
-      if(!me && S.wfollow==="me") S.wfollow="dest";  // no GPS → Waze locks onto the destination
-      render(false);
-      if(watchId===null && S.autoGps) startWatch();
-
-      toast(me ? "Both maps locked → " + d.name : "Both maps locked (no GPS) → " + d.name);
-      if(S.autoWaze) openWaze();
+      if(!r[0]){ toast("Couldn't find that — try lat,lon"); return; }
+      lockTrip(r[0], r[1]);
     });
   }
   $("goBtn").addEventListener("click", doGo);
-  $("dest").addEventListener("keydown", function(e){ if(e.key==="Enter") doGo(); });
 
   /* ---------- outgoing links (always noopener) ---------- */
   function open(url){ window.open(url, "_blank", "noopener,noreferrer"); }
@@ -467,7 +644,9 @@
   S.zg=clamp(S.zg||12,S.gmin,S.gmax); S.zw=clamp(S.zw||16,S.wmin,S.wmax);
   if(!S.lat && !S.lon){ S.lat=25.2048; S.lon=55.2708; }
   if(!hasDest() && S.gmode==="route") S.gmode="free";
-  if(S.dname){ $("dest").value=S.dname; pushRecent(S.dname); }
+  loadRecents();
+  if(S.dname) $("dest").value=S.dname;
+  if(hasDest() && S.dname) pushRecent({name:S.dname, lat:S.dlat, lon:S.dlon, sub:""});
   $("lockBtn").textContent="🔗 Link "+(S.link?"ON":"OFF");
   $("lockBtn").classList.toggle("on", S.link);
   if(S.hide){ $("zoombar").style.display="none"; $("zbToggle").textContent="▴"; }

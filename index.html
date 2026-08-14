@@ -12,7 +12,7 @@
   font-src 'self';
   manifest-src 'self';
   worker-src 'self';
-  connect-src 'self' https://nominatim.openstreetmap.org;
+  connect-src 'self' https://photon.komoot.io https://nominatim.openstreetmap.org;
   frame-src https://maps.google.com https://www.google.com https://embed.waze.com;
   upgrade-insecure-requests;">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
@@ -34,8 +34,11 @@
 
   <div id="top">
     <div id="gorow">
-      <input id="dest" placeholder="Where do you want to go?" enterkeyhint="go" autocomplete="off" list="recents">
-      <datalist id="recents"></datalist>
+      <div id="searchwrap">
+        <input id="dest" placeholder="எங்க போகணும்? / Where to?" enterkeyhint="go"
+               autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
+        <div id="sug"></div>
+      </div>
       <button id="goBtn">GO</button>
       <button class="btn gps" id="gpsBtn" title="Follow my GPS">◎</button>
       <button class="btn" id="menuBtn" title="Settings &amp; help">☰</button>
