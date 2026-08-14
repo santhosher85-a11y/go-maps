@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="
+  default-src 'none';
+  base-uri 'none';
+  form-action 'none';
+  script-src 'self';
+  style-src 'self';
+  img-src 'self' data:;
+  font-src 'self';
+  manifest-src 'self';
+  worker-src 'self';
+  connect-src 'self' https://nominatim.openstreetmap.org;
+  frame-src https://maps.google.com https://www.google.com https://embed.waze.com;
+  upgrade-insecure-requests;">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="theme-color" content="#0b0f14">
+<meta name="description" content="Type one destination and see the whole route in Google satellite view above live Waze traffic below.">
+<meta name="author" content="SanthoshP">
+<title>Go — Maps + Waze</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="favicon-32.png" sizes="32x32">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<div id="app">
+
+  <div id="top">
+    <div id="gorow">
+      <input id="dest" placeholder="Where do you want to go?" enterkeyhint="go" autocomplete="off" list="recents">
+      <datalist id="recents"></datalist>
+      <button id="goBtn">GO</button>
+      <button class="btn gps" id="gpsBtn" title="Follow my GPS">◎</button>
+      <button class="btn" id="menuBtn" title="Settings &amp; help">☰</button>
+    </div>
+    <div id="trip">
+      <span id="lockPill" title="Both panes are locked to this trip">🔒 LOCKED</span>
+      <span id="tripTxt">Type a place and tap GO — both maps set themselves.</span>
+      <button class="btn sm" id="flipBtn" title="Split direction">⇅</button>
+      <button class="btn sm" id="zbToggle" title="Hide/show zoom">▾</button>
+    </div>
+  </div>
+
+  <div id="stack" class="v">
+    <div class="pane" id="paneG">
+      <span class="tag g" id="tagG">GOOGLE · EARTH VIEW</span>
+      <span class="zbadge" id="zbG">z12</span>
+      <iframe id="mapG" title="Google map" allow="" loading="eager"></iframe>
+    </div>
+    <div id="div"></div>
+    <div class="pane" id="paneW">
+      <span class="tag w" id="tagW">WAZE · ON ME</span>
+      <span class="zbadge" id="zbW">z16</span>
+      <iframe id="mapW" title="Waze live map" allow="" loading="eager"></iframe>
+      <div class="note" id="wazeNote">Waze's embeddable map shows <b>live traffic + a pin</b> — it cannot draw a route line.
+        The route is in the Google pane above; for Waze's own route use <b>▶ Waze app</b>.</div>
+    </div>
+  </div>
+
+  <div id="zoombar">
+    <div class="row g" id="rowG">
+      <span class="lbl g">GOOGLE</span>
+      <button class="step" data-z="g" data-d="-1">−</button>
+      <input type="range" id="zG" min="1" max="21" step="1" value="12">
+      <button class="step" data-z="g" data-d="1">+</button>
+      <span class="val" id="vG">12</span>
+    </div>
+    <div class="row w">
+      <span class="lbl w">WAZE</span>
+      <button class="step" data-z="w" data-d="-1">−</button>
+      <input type="range" id="zW" min="3" max="17" step="1" value="16">
+      <button class="step" data-z="w" data-d="1">+</button>
+      <span class="val" id="vW">16</span>
+    </div>
+    <div id="linkrow">
+      <button class="btn sm" id="lockBtn">🔗 Link OFF</button>
+      <button class="btn sm" id="presetBtn">Reset</button>
+      <button class="btn sm" id="navW">▶ Waze app</button>
+      <button class="btn sm" id="navG">▶ Maps app</button>
+    </div>
+  </div>
+</div>
+
+<div id="shield"></div>
+
+<div id="sheet">
+  <div id="sheetbox">
+    <h2>Settings &amp; help</h2>
+    <p class="by">Concept developed by <b>SanthoshP</b></p>
+
+    <div class="chk">
+      <input type="checkbox" id="autoWaze">
+      <label for="autoWaze">On GO, also launch the <b>Waze app</b> with navigation started</label>
+    </div>
+    <div class="chk">
+      <input type="checkbox" id="autoGps" checked>
+      <label for="autoGps">On GO, use my GPS as the starting point</label>
+    </div>
+    <div class="chk">
+      <input type="checkbox" id="sandboxOn" checked>
+      <label for="sandboxOn"><b>Locked frames</b> — stop the two embedded maps from taking over the app window. Untick only if a pane refuses to load.</label>
+    </div>
+
+    <div class="field">
+      <label>Google pane</label>
+      <select id="gmode">
+        <option value="route">Route overview (auto-fit whole trip)</option>
+        <option value="free">Free Earth view (my zoom slider)</option>
+      </select>
+    </div>
+    <div class="field">
+      <label>Waze centres on</label>
+      <select id="wfollow">
+        <option value="me">Me (live traffic around the car)</option>
+        <option value="dest">The destination</option>
+      </select>
+    </div>
+    <div class="field">
+      <label>Google layer</label>
+      <select id="layer">
+        <option value="h">Satellite + labels (Earth look)</option>
+        <option value="k">Satellite only (pure Earth)</option>
+        <option value="p">Terrain</option>
+        <option value="m">Normal road map</option>
+      </select>
+    </div>
+    <div class="field">
+      <label>Start from</label><input id="fromIn" placeholder="blank = my GPS · or lat,lon">
+    </div>
+    <div class="field">
+      <label>Zoom limits</label>
+      <input id="limIn" placeholder="8-14 / 14-17" title="Google min-max / Waze min-max">
+    </div>
+    <p class="hint">Format <code>8-14 / 14-17</code> — first pair caps the Google slider, second caps Waze (Waze allows 3–17 only).</p>
+    <div class="field">
+      <label>Maps API key</label><input id="keyIn" placeholder="optional — cleaner satellite">
+    </div>
+
+    <div class="chips">
+      <button class="btn sm" id="applyBtn">Apply</button>
+      <button class="btn sm" id="saveBtn">Copy my setup link</button>
+      <button class="btn sm" id="clearBtn">Clear trip</button>
+      <button class="btn sm" id="wazeRoute">Waze route in browser ↗</button>
+      <button class="btn sm" id="wipeBtn">Erase saved settings</button>
+      <button class="btn sm" id="openG">Google pane ↗</button>
+      <button class="btn sm" id="openW">Waze pane ↗</button>
+      <button class="btn sm" id="earthBtn">Real 3D Earth ↗</button>
+      <button class="btn sm" id="closeBtn">Close</button>
+    </div>
+
+    <h3>How one GO works</h3>
+    <ol>
+      <li>Type the place (or paste <code>lat,lon</code>) and tap <b>GO</b>.</li>
+      <li>It finds the place, takes your GPS as the start, and sets <b>both</b> maps at once.</li>
+      <li>Google draws the whole route zoomed out; Waze sits close on live traffic.</li>
+      <li>Both panes stay locked to that trip — the 🔒 pill at the top shows it. Tap the pill any time to snap Google back to the route.</li>
+      <li>Tap the pane labels to change what each one shows: Google <b>route ↔ Earth</b>, Waze <b>me → destination → midway</b>.</li>
+    </ol>
+
+    <h3>What Waze can and cannot do here</h3>
+    <p>Waze's official embeddable map takes only a centre point, a zoom and a pin. <b>It has no route feature</b> — no company can embed a Waze route in another page. So:</p>
+    <ul>
+      <li>The <b>route line</b> comes from the Google pane. That one is real, drawn from your start to your destination.</li>
+      <li>The <b>Waze pane</b> is locked to the trip too, but as live traffic + a pin: on you, on the destination, or midway.</li>
+      <li>For a real Waze route with voice, tap <b>▶ Waze app</b> — it opens Waze already navigating to the same place.</li>
+      <li><b>Waze route in browser ↗</b> opens Waze's own Live Map directions page in a new tab, filled with your start and destination.</li>
+    </ul>
+
+    <h3>Install it as an app</h3>
+    <ol>
+      <li>Open this page in <b>Chrome on Android</b>.</li>
+      <li>Menu ⋮ → <b>Install app</b> (or <b>Add to Home screen</b>).</li>
+      <li>It gets its own icon and opens full-screen with no browser bars.</li>
+      <li>It keeps working with no signal — only the map tiles need data.</li>
+    </ol>
+
+    <h3>Privacy &amp; security</h3>
+    <ul>
+      <li>No account, no login, no server of mine — nothing about you is uploaded or stored anywhere online.</li>
+      <li><b>Zero third-party code.</b> The app loads no outside libraries, ads or trackers, so there is no supply chain to poison.</li>
+      <li>Your GPS position stays inside the phone. The <i>only</i> thing that ever leaves is the place name you type, sent to OpenStreetMap to turn it into coordinates.</li>
+      <li>The two map panes are locked-down frames: they cannot read this app, cannot ask for your camera, microphone or GPS, and cannot navigate the window away.</li>
+      <li>Settings are saved on the phone only. <b>Erase saved settings</b> wipes them.</li>
+      <li><b>Copy my setup link</b> puts your coordinates after the <code>#</code> in the link. That part is never sent to any web server, but don't post that link publicly.</li>
+    </ul>
+
+    <h3>Real turn-by-turn while driving</h3>
+    <ul>
+      <li>This app shows maps, not voice guidance. <b>▶ Waze app</b> / <b>▶ Maps app</b> hand the same destination to the real app.</li>
+      <li><b>Split screen:</b> Recents → long-press Waze icon → <b>Split screen</b> → pick Google Maps for the other half.</li>
+      <li>Turn <b>battery optimisation off</b> for both apps, or Android pauses the background one.</li>
+      <li>Mute one app's voice so you hear only one set of directions.</li>
+      <li><b>Best setup:</b> Waze on the phone, Google Maps on the car's Android Auto screen.</li>
+      <li>Both at once costs roughly 15% battery per hour — keep it charging.</li>
+    </ul>
+
+    <p class="credit">Go — Maps + Waze · concept developed by <b>SanthoshP</b></p>
+  </div>
+</div>
+
+<div id="toast"></div>
+<script src="app.js"></script>
+</body>
+</html>
